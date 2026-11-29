@@ -13,8 +13,9 @@ import torch
 import torch.distributed as dist
 import transformer_engine.pytorch as te
 from torch import nn
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.profiler import ProfilerActivity, profile
 from torch.utils.checkpoint import checkpoint
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -30,7 +31,10 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement imp
     TensorAtomic,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
-from tests.unit_tests.distributed.mfsdp_v2.profiler_utils import collect_linked_event_groups
+from tests.unit_tests.distributed.mfsdp_v2.profiler_utils import (
+    collect_linked_event_groups,
+    event_groups_overlap,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +115,17 @@ _TENSOR_ATOMIC_ZERO2_PLACEMENTS = Placements(
 _TENSOR_ATOMIC_ZERO3_PLACEMENTS = Placements(
     dp_axes=[0], parameter=[TensorAtomic()], gradient=[TensorAtomic()], optimizer=[TensorAtomic()]
 )
+
+
+def _mb(num_bytes: int) -> str:
+    return f"{num_bytes / 1024**2:.2f} MB"
+
+
+# CPU ops that a device event chains up to via cpu_parent, used to attribute the device
+# work to its enclosing collective or matmul operation.
+_ALL_GATHER_OP_NAME_SUBSTRING = "allgather"
+_REDUCE_SCATTER_OP_NAME_SUBSTRING = "reduce_scatter"
+_GEMM_OP_NAME_SUBSTRING = "aten::mm"
 
 
 def _hsdp_placements() -> Placements:
@@ -604,11 +619,12 @@ def test_root_backward_returns_to_resting_memory(distributed_setup):
     dim = 4096
     dtype = torch.bfloat16
     model = MultiChildModel(dim=dim, num_children=2).to(dtype=dtype, device=device)
-    placements = _flat_placements()
+    placements = _default_placements()
     policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
-    for layer in model.layers:
-        fully_shard(layer, mesh=mesh, placements=placements, mixed_precision_policy=policy)
-    fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
+    with fully_shard_context(device=device):
+        for layer in model.layers:
+            fully_shard(layer, mesh=mesh, placements=placements, mixed_precision_policy=policy)
+        fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
 
     x = torch.randn(2, dim, device=device, dtype=dtype, requires_grad=True)
     output = model(x)
@@ -681,23 +697,14 @@ def test_overlaps_communication_and_compute(distributed_setup, use_symm_mem):
 
     mesh = DeviceMesh.from_group(dp_group, device.type)
     model = MultiChildModel(dim=dim, num_children=num_children).to(dtype=dtype)
-    placements = _flat_placements()
+    placements = _default_placements()
     policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
-    for layer in model.layers:
-        fully_shard(
-            layer,
-            mesh=mesh,
-            placements=placements,
-            mixed_precision_policy=policy,
-            use_symm_mem=use_symm_mem,
-        )
-    fully_shard(
-        model,
-        mesh=mesh,
-        placements=placements,
-        mixed_precision_policy=policy,
-        use_symm_mem=use_symm_mem,
-    )
+    with fully_shard_context(device=device, use_symmetric_memory=use_symm_mem):
+        for layer in model.layers:
+            fully_shard(
+                layer, mesh=mesh, placements=placements, mixed_precision_policy=policy
+            )
+        fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
 
     x = torch.randn(4096, dim, device=device, dtype=dtype, requires_grad=True)
 
@@ -716,35 +723,39 @@ def test_overlaps_communication_and_compute(distributed_setup, use_symm_mem):
         # drop the CUDA events.
         torch.cuda.synchronize(device)
 
-    gemm_kernels = collect_linked_kernels(prof, _GEMM_OP_NAME_SUBSTRING)
+    gemm_groups = collect_linked_event_groups(prof, _GEMM_OP_NAME_SUBSTRING)
     # Each child Linear runs one forward and two backward matmuls. aten::mm may also
     # launch auxiliary kernels, so check only the matmul lower bound.
-    assert len(gemm_kernels) >= 3 * num_children, (
+    assert len(gemm_groups) >= 3 * num_children, (
         f"Expected at least {3 * num_children} kernels linked to GEMMs, got "
-        f"{len(gemm_kernels)}: "
-        f"{[kernel.name for kernel in gemm_kernels]}"
+        f"{len(gemm_groups)}: "
+        f"{gemm_groups[:20]}"
     )
 
-    allgather_kernels = collect_linked_kernels(prof, _ALL_GATHER_OP_NAME_SUBSTRING)
-    reduce_scatter_kernels = collect_linked_kernels(prof, _REDUCE_SCATTER_OP_NAME_SUBSTRING)
+    allgather_groups = collect_linked_event_groups(prof, _ALL_GATHER_OP_NAME_SUBSTRING)
+    reduce_scatter_groups = collect_linked_event_groups(
+        prof, _REDUCE_SCATTER_OP_NAME_SUBSTRING
+    )
     # The num_children child layers plus the root are each a sharded module; each does a
     # forward and a backward all-gather and one reduce-scatter. Zero-CTA moves the
     # all-gather to copy-engine memcpys, so it should not emit all-gather kernels.
     num_sharded_modules = num_children + 1
     expected_allgather_kernel_count = 0 if use_symm_mem else 2 * num_sharded_modules
-    assert len(allgather_kernels) == expected_allgather_kernel_count, (
+    assert len(allgather_groups) == expected_allgather_kernel_count, (
         f"Expected {expected_allgather_kernel_count} all-gather kernels, got "
-        f"{len(allgather_kernels)}: {[kernel.name for kernel in allgather_kernels]}"
+        f"{len(allgather_groups)}: {allgather_groups[:20]}"
     )
-    assert len(reduce_scatter_kernels) == num_sharded_modules, (
+    assert len(reduce_scatter_groups) == num_sharded_modules, (
         f"Expected {num_sharded_modules} reduce-scatter kernels, got "
-        f"{len(reduce_scatter_kernels)}: {[kernel.name for kernel in reduce_scatter_kernels]}"
+        f"{len(reduce_scatter_groups)}: {reduce_scatter_groups[:20]}"
     )
 
-    allgather_streams = {kernel.device_resource_id for kernel in allgather_kernels}
-    reduce_scatter_streams = {kernel.device_resource_id for kernel in reduce_scatter_kernels}
-    gemm_streams = {kernel.device_resource_id for kernel in gemm_kernels}
-    if allgather_kernels:
+    allgather_streams = {e.device_resource_id for g in allgather_groups for e in g}
+    reduce_scatter_streams = {
+        e.device_resource_id for g in reduce_scatter_groups for e in g
+    }
+    gemm_streams = {e.device_resource_id for g in gemm_groups for e in g}
+    if allgather_groups:
         assert len(allgather_streams) == 1
     assert len(reduce_scatter_streams) == 1
     assert allgather_streams.isdisjoint(reduce_scatter_streams)
@@ -752,22 +763,22 @@ def test_overlaps_communication_and_compute(distributed_setup, use_symm_mem):
     assert reduce_scatter_streams.isdisjoint(gemm_streams)
 
     allgather_overlap_count = sum(
-        any(events_overlap(kernel, gemm) for gemm in gemm_kernels) for kernel in allgather_kernels
+        any(event_groups_overlap(g, gemm) for gemm in gemm_groups) for g in allgather_groups
     )
     reduce_scatter_overlap_count = sum(
-        any(events_overlap(kernel, gemm) for gemm in gemm_kernels)
-        for kernel in reduce_scatter_kernels
+        any(event_groups_overlap(g, gemm) for gemm in gemm_groups)
+        for g in reduce_scatter_groups
     )
     expected_allgather_overlap = 2 * (num_children - 1)
     expected_reduce_scatter_overlap = num_children - 1
     if not use_symm_mem:
         assert allgather_overlap_count >= expected_allgather_overlap, (
             f"Expected at least {expected_allgather_overlap} all-gathers to "
-            f"overlap compute, got {allgather_overlap_count}/{len(allgather_kernels)}."
+            f"overlap compute, got {allgather_overlap_count}/{len(allgather_groups)}."
         )
     assert reduce_scatter_overlap_count >= expected_reduce_scatter_overlap, (
         f"Expected at least {expected_reduce_scatter_overlap} reduce-scatters to overlap "
-        f"compute, got {reduce_scatter_overlap_count}/{len(reduce_scatter_kernels)}."
+        f"compute, got {reduce_scatter_overlap_count}/{len(reduce_scatter_groups)}."
     )
 
     # Release the dedicated communicator so it does not leak into the shared session.
