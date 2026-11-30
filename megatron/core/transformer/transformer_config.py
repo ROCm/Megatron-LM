@@ -1729,8 +1729,15 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if self.dsa_kernel_backend is None:
+            # The "cudnn" fused DSA path is CUDA-only (flash_mla, nvidia-cudnn-frontend,
+            # an SM90+ assert), so on ROCm it can never be the default -- it would fail
+            # construction telling the user to install NVIDIA packages. Default to the
+            # PyTorch fallback there; an explicit dsa_kernel_backend still validates.
             self.dsa_kernel_backend = (
-                "cudnn" if self.experimental_attention_variant == "dsv4_hybrid" else "none"
+                "cudnn"
+                if self.experimental_attention_variant == "dsv4_hybrid"
+                and torch.version.hip is None
+                else "none"
             )
 
         if self.use_transformer_engine_op_fuser and self.moe_grouped_gemm:
