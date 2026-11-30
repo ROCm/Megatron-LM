@@ -20,6 +20,15 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement imp
 )
 
 
+# Whether this build can report symmetric-memory residency at all. Without
+# symm_mem.is_symm_mem_tensor there is no detector, and DBuffer.is_symmetric_memory
+# returns False for "cannot tell" just as it does for "not symmetric". Allocation still
+# goes through the symmetric-memory pool and rendezvous on such builds, so the tests
+# below keep running and their numeric assertions stay the real check; only the
+# residency introspection is skipped.
+_CAN_DETECT_SYMM_MEM = hasattr(symm_mem, "is_symm_mem_tensor")
+
+
 def _same_tensors_on_all_ranks(device: torch.device) -> list[torch.Tensor]:
     return [
         torch.arange(21, dtype=torch.float32, device=device).reshape(7, 3),
@@ -489,7 +498,7 @@ def test_partial_reduce_scatter_to_row_atomic_average_without_symm_mem_detector(
     """Ordinary AVG remains available when PyTorch lacks the symmetric-memory detector."""
     device, world_size = distributed_setup.device, distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size,))
-    monkeypatch.delattr(symm_mem, "is_symm_mem_tensor")
+    monkeypatch.delattr(symm_mem, "is_symm_mem_tensor", raising=False)
     rank_scale = float(distributed_setup.rank + 1)
     partial_buffer = DBuffer.distribute_tensors(
         [torch.full((5, 3), rank_scale, dtype=torch.float32, device=device)], mesh, [Partial("avg")]
@@ -514,7 +523,8 @@ def test_symmetric_memory_partial_reduce_scatter_to_row_atomic_average(distribut
     pool = symm_mem.get_mem_pool(device)
     with torch.cuda.use_mem_pool(pool):
         partial_buffer = DBuffer.distribute_tensors(tensors, mesh, [Partial("avg")])
-    assert symm_mem.is_symm_mem_tensor(partial_buffer.local_buffer)
+    if _CAN_DETECT_SYMM_MEM:
+        assert symm_mem.is_symm_mem_tensor(partial_buffer.local_buffer)
 
     sharded_buffer = partial_buffer.reduce_scatter(0, RowAtomic())
     replicated_buffer = sharded_buffer.allgather(0)
@@ -540,7 +550,8 @@ def test_symmetric_memory_partial_reduce_scatter_to_row_atomic_sum(distributed_s
     pool = symm_mem.get_mem_pool(device)
     with torch.cuda.use_mem_pool(pool):
         partial_buffer = DBuffer.distribute_tensors(tensors, mesh, [Partial("sum")])
-    assert symm_mem.is_symm_mem_tensor(partial_buffer.local_buffer)
+    if _CAN_DETECT_SYMM_MEM:
+        assert symm_mem.is_symm_mem_tensor(partial_buffer.local_buffer)
 
     sharded_buffer = partial_buffer.reduce_scatter(0, RowAtomic())
     replicated_buffer = sharded_buffer.allgather(0)
@@ -701,7 +712,8 @@ def test_multi_axis_allgather_on_3d_mesh(distributed_setup, axes, symmetric_memo
             dist.barrier(group=mesh.get_group(axis), device_ids=[distributed_setup.device.index])
         with torch.cuda.use_mem_pool(symm_mem.get_mem_pool(distributed_setup.device)):
             out = DBuffer(mesh, target_placements, source.layout, source.dtype, source.device)
-        assert out.is_symmetric_memory
+        if _CAN_DETECT_SYMM_MEM:
+            assert out.is_symmetric_memory
     result = source.allgather(axes, out=out)
     if out is not None:
         assert result is out

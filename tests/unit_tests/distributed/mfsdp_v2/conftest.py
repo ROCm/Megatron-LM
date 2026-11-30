@@ -42,7 +42,15 @@ def distributed_setup() -> Iterator[DistributedSetup]:
         device = torch.device(f"cuda:{local_rank}")
         # is_symm_mem_tensor() marks the current symmetric-memory backend as in use,
         # even for ordinary tensors, so select NCCL before any DBuffer test calls it.
-        symm_mem.set_backend("NCCL")
+        #
+        # Only where that detector exists. The NCCL backend requires an explicit
+        # enable_symm_mem_for_group() before rendezvous, which nothing here calls, so
+        # selecting it on a build without is_symm_mem_tensor() buys no protection and
+        # costs every symmetric-memory rendezvous ("get_group_info: no group info
+        # associated with the group name 0"). The default CUDA/HIP backend needs no
+        # registration, and these tests assert numerics rather than ncclSymk kernels.
+        if hasattr(symm_mem, "is_symm_mem_tensor"):
+            symm_mem.set_backend("NCCL")
     else:
         device = torch.device("cpu")
 

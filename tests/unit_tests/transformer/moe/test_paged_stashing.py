@@ -119,6 +119,32 @@ def test_disabled_paged_stash_does_not_query_device(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+# Triton 3.6.0's AMD buffer-ops path crashes compiling both paged-stash kernels:
+# TritonAMDGPUCanonicalizePointers trips an ArrayRef<mlir::ValueRange> bounds assertion
+# in LLVM and make_ttgir reports "PassManager::run failed".
+#
+# Localized by compiling for gfx950 with hand-set specialization attributes. The trigger
+# is tt.pointer_range=32, which HIPBackend.get_tensor_specialization adds to every
+# in-2GB pointer only when knobs.amd.use_buffer_ops is set; with tt.divisibility alone
+# both kernels compile. Applying it to one argument at a time, exactly the pointers that
+# a branch reassigns crash -- cuda_src_ptr, host_src_ptr, free_list_cuda_ptr and
+# free_list_host_ptr, the four that `if spill == 1:` swaps -- while the directly used
+# ones (dst_ptr, page_record_ptr, the tails) are all fine. paged_stash_copy_kernel
+# agrees: it compiles with HAS_HOST_BUFFER=False and crashes with True, the case that
+# introduces the same conditional pointer selection. Reduced kernels reproducing just
+# that shape still compile, so the pass needs more of the real kernel's structure than
+# the conditional assignment alone.
+#
+# The kernels themselves are correct: with AMDGCN_USE_BUFFER_OPS=0, which drops
+# add_canonicalize_pointers from the AMD pipeline, all 24 cases pass bit-exact on gfx950.
+# Unmark once Triton's AMD backend is fixed. Do not clear this by disabling buffer ops
+# suite-wide -- that changes codegen for every other kernel under test. Restructuring the
+# kernels to branch at the use site instead of reassigning the pointers would likely also
+# avoid it, at the cost of diverging from upstream in product code.
+@pytest.mark.failing_on_rocm(
+    reason="Triton AMD TritonAMDGPUCanonicalizePointers asserts on paged_stash_pop_kernel; "
+    "passes with AMDGCN_USE_BUFFER_OPS=0"
+)
 class TestPagedTensorRoundTrip:
     """Stash -> reload through the copy/pop kernels under different launch configurations."""
 
