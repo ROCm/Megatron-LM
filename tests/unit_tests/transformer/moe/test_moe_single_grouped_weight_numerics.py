@@ -682,6 +682,12 @@ class TestMoESingleGroupedWeightNumerics:
 
         self.assert_all_ranks_passed(local_passed, local_error)
 
+    @pytest.mark.failing_on_rocm(
+        reason=(
+            "TE native grouped-tensor GroupedLinear path unavailable on ROCm "
+            "(single_grouped_weight + op-fuser)"
+        )
+    )
     @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
     @pytest.mark.parametrize("gradient_accumulation_fusion", [False, True])
     def test_single_grouped_weight_parity_with_primary_param_gather(
@@ -696,6 +702,12 @@ class TestMoESingleGroupedWeightNumerics:
             use_transformer_engine_op_fuser=True,
         )
 
+    @pytest.mark.failing_on_rocm(
+        reason=(
+            "TE native grouped-tensor GroupedLinear path unavailable on ROCm "
+            "(single_grouped_weight + op-fuser)"
+        )
+    )
     @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
     @pytest.mark.parametrize("gradient_accumulation_fusion", [False, True])
     def test_single_grouped_weight_parity_without_primary_param_gather(

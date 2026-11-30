@@ -5,6 +5,7 @@ import sys
 import pytest
 
 from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.utils import is_te_min_version
 from megatron.training.arguments import parse_args, validate_args
 
 
@@ -41,5 +42,11 @@ def test_te_cross_entropy_loss_fusion_is_disabled_by_training_args(monkeypatch):
     args.cross_entropy_loss_fusion = True
     args.cross_entropy_fusion_impl = 'te'
 
-    with pytest.raises(AssertionError, match="Transformer Engine cross entropy loss fusion"):
+    # TE < 2.19 kept fused CE grads in BF16 and is rejected; TE >= 2.19 is allowed.
+    if is_te_min_version("2.19.0"):
         validate_args(args)
+        assert args.cross_entropy_loss_fusion
+        assert args.cross_entropy_fusion_impl == 'te'
+    else:
+        with pytest.raises(AssertionError, match="Transformer Engine cross entropy loss fusion"):
+            validate_args(args)
