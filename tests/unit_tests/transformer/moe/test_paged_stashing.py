@@ -119,32 +119,6 @@ def test_disabled_paged_stash_does_not_query_device(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-# Triton 3.6.0's AMD buffer-ops path crashes compiling both paged-stash kernels:
-# TritonAMDGPUCanonicalizePointers trips an ArrayRef<mlir::ValueRange> bounds assertion
-# in LLVM and make_ttgir reports "PassManager::run failed".
-#
-# Localized by compiling for gfx950 with hand-set specialization attributes. The trigger
-# is tt.pointer_range=32, which HIPBackend.get_tensor_specialization adds to every
-# in-2GB pointer only when knobs.amd.use_buffer_ops is set; with tt.divisibility alone
-# both kernels compile. Applying it to one argument at a time, exactly the pointers that
-# a branch reassigns crash -- cuda_src_ptr, host_src_ptr, free_list_cuda_ptr and
-# free_list_host_ptr, the four that `if spill == 1:` swaps -- while the directly used
-# ones (dst_ptr, page_record_ptr, the tails) are all fine. paged_stash_copy_kernel
-# agrees: it compiles with HAS_HOST_BUFFER=False and crashes with True, the case that
-# introduces the same conditional pointer selection. Reduced kernels reproducing just
-# that shape still compile, so the pass needs more of the real kernel's structure than
-# the conditional assignment alone.
-#
-# The kernels themselves are correct: with AMDGCN_USE_BUFFER_OPS=0, which drops
-# add_canonicalize_pointers from the AMD pipeline, all 24 cases pass bit-exact on gfx950.
-# Unmark once Triton's AMD backend is fixed. Do not clear this by disabling buffer ops
-# suite-wide -- that changes codegen for every other kernel under test. Restructuring the
-# kernels to branch at the use site instead of reassigning the pointers would likely also
-# avoid it, at the cost of diverging from upstream in product code.
-@pytest.mark.failing_on_rocm(
-    reason="Triton AMD TritonAMDGPUCanonicalizePointers asserts on paged_stash_pop_kernel; "
-    "passes with AMDGCN_USE_BUFFER_OPS=0"
-)
 class TestPagedTensorRoundTrip:
     """Stash -> reload through the copy/pop kernels under different launch configurations."""
 
@@ -189,6 +163,83 @@ class TestPagedTensorRoundTrip:
 
         assert overflow.item() == 0
         assert torch.equal(paged._tensor[:num_tokens], src[:num_tokens])
+
+    @staticmethod
+    def _make(cuda_tokens, host_tokens, num_tokens=300, hidden_size=128):
+        """A stash buffer sized to force a chosen allocation path, and a tensor to stash."""
+        device = torch.device("cuda")
+        overflow = torch.zeros(1, dtype=torch.int64, device=device)
+        host_spill = torch.zeros(1, dtype=torch.int64, device=device)
+        stash = PagedStashBuffer(
+            cuda_tokens,
+            hidden_size,
+            64,
+            device,
+            overflow,
+            host_spill,
+            torch.bfloat16,
+            num_tokens_host=host_tokens,
+        )
+        src = torch.randn(num_tokens, hidden_size, device=device, dtype=torch.bfloat16)
+        paged = PagedTensor(
+            src.clone(),
+            num_tokens_tensor=torch.tensor([num_tokens], dtype=torch.int64, device=device),
+            max_num_tokens=num_tokens,
+            hidden_size=hidden_size,
+            page_size=64,
+        )
+        return stash, paged, src
+
+    # The three tests below cover the copy/pop kernels' host-spill, overflow and
+    # unpoppable-host branches. The model-level tests that otherwise reach them
+    # (TestPagedStashingOverBudget, TestNcclEpPagedStashing) need Hybrid EP or NCCL EP and
+    # skip without it, which left these paths untested on a plain single-GPU runner.
+
+    def test_host_spill_round_trip_is_bit_exact(self):
+        """CUDA full but host has room: stash lands in pinned host pages and reloads."""
+        stash, paged, src = self._make(cuda_tokens=128, host_tokens=4096)
+        paged.offload_to_stash(stash)
+        paged._tensor = torch.zeros_like(src)
+        paged.reload_from_stash(stash)
+        torch.cuda.synchronize()
+
+        assert paged.spilled_to_host.item() == 1
+        assert stash.host_spill.item() == 1
+        assert stash.overflow.item() == 0
+        assert torch.equal(paged._tensor, src)
+
+    def test_overflow_is_recorded_and_nothing_is_copied(self):
+        """CUDA full and no host buffer: overflow is set and the free list is left intact."""
+        stash, paged, src = self._make(cuda_tokens=128, host_tokens=0)
+        head = stash.free_list_head.clone()
+        tail = stash.free_list_tail.clone()
+
+        paged.offload_to_stash(stash)
+        paged._tensor = torch.zeros_like(src)
+        paged.reload_from_stash(stash)
+        torch.cuda.synchronize()
+
+        assert stash.overflow.item() == 1
+        assert paged.spilled_to_host.item() == 1
+        # Overflow is not a successful host spill, so the global spill flag stays clear.
+        assert stash.host_spill.item() == 0
+        assert torch.equal(stash.free_list_head, head)
+        assert torch.equal(stash.free_list_tail, tail)
+        assert not paged._tensor.any()
+
+    def test_pop_without_host_free_list_is_a_noop(self):
+        """spilled_to_host with a zero-capacity host free list: pop nothing, keep the tails."""
+        stash, paged, src = self._make(cuda_tokens=4096, host_tokens=0)
+        paged.offload_to_stash(stash)
+        tail = stash.free_list_tail.clone()
+
+        paged.spilled_to_host.fill_(1)
+        paged._tensor = torch.zeros_like(src)
+        paged.reload_from_stash(stash)
+        torch.cuda.synchronize()
+
+        assert torch.equal(stash.free_list_tail, tail)
+        assert not paged._tensor.any()
 
 
 class MoEModelTestContainer:

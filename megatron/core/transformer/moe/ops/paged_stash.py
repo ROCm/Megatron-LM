@@ -17,6 +17,19 @@ __all__ = [
 ]
 
 
+# Triton 3.6.0 AMD caveat: do not `return` from inside a branch that has selected one of
+# several pointers. TritonAMDGPUCanonicalizePointers then asserts (ArrayRef index out of
+# range -> "PassManager::run failed"), but only on AMD with buffer ops on, which is the
+# default; gfx950 crashes where sm90 compiles the same kernel. Skip the copy with a zero
+# token count instead of returning. A pointer crossing a structured `if` is fine, and so
+# is a return placed before any pointer has been selected (see `overflow` below).
+#
+# Verified: re-adding one bare `return` to the overflow arm reproduces the exact assertion.
+# The likely mechanism is that the return forces unstructured control flow, making the
+# pointer a block argument the pass cannot trace to its base -- but reduced kernels with
+# just that shape still compile, so treat the mechanism as unconfirmed.
+
+
 @triton.jit
 def paged_stash_copy_kernel(
     src_ptr,
@@ -74,6 +87,8 @@ def paged_stash_copy_kernel(
 
     # Assume CUDA path: set everything for GPU stash
     spill = 0
+    stash_overflow = 0
+    copy_tokens = num_tokens
     dst_ptr = cuda_dst_ptr
     free_list_ptr = free_list_cuda_ptr
     head = head_cuda
@@ -102,21 +117,25 @@ def paged_stash_copy_kernel(
             new_head_cuda = head_cuda
             new_head_host = head_host + required_pages
         else:
-            if pid == 0:
-                tl.store(overflow_ptr, 1)
-                tl.store(spilled_to_host_ptr, 1)
-                tl.store(new_free_list_head_ptr, head_cuda)
-                tl.store(new_free_list_head_ptr + 1, head_host)
-            return
+            # No room in either buffer: record overflow and copy nothing. Skipping the
+            # loop rather than returning keeps dst_ptr out of an unstructured branch.
+            stash_overflow = 1
+            copy_tokens = num_tokens * 0  # int64 zero: a literal 0 would be int32 here
+            new_head_cuda = head_cuda
+            new_head_host = head_host
 
     if pid == 0:
-        tl.store(spilled_to_host_ptr, spill)
-        if spill == 1:
-            tl.store(host_spill_global_ptr, 1)
+        if stash_overflow == 1:
+            tl.store(overflow_ptr, 1)
+            tl.store(spilled_to_host_ptr, 1)
+        else:
+            tl.store(spilled_to_host_ptr, spill)
+            if spill == 1:
+                tl.store(host_spill_global_ptr, 1)
 
     # Copy loop: strided over tokens
     token_idx = pid
-    while token_idx < num_tokens:
+    while token_idx < copy_tokens:
         page_slot = token_idx // PAGE_SIZE
         token_in_page = token_idx % PAGE_SIZE
         free_list_idx = (head + page_slot) % cap
@@ -212,25 +231,27 @@ def paged_stash_pop_kernel(
     cap = cap_cuda
     new_tail_cuda = tail_cuda + required_pages
     new_tail_host = tail_host
+    pop_tokens = num_tokens
 
     # Only when spilled to host: load host state and switch
     if spill == 1:
         cap_host = tl.load(free_list_capacity_ptr + 1)
-        if cap_host == 0:
-            # Cannot pop from host; preserve tails (no-op for free-list state).
-            if pid == 0:
-                tl.store(new_free_list_tail_ptr, tail_cuda)
-                tl.store(new_free_list_tail_ptr + 1, tail_host)
-            return
         src_ptr = host_src_ptr
         free_list_ptr = free_list_host_ptr
         tail = tail_host
         cap = cap_host
         new_tail_cuda = tail_cuda
         new_tail_host = tail_host + required_pages
+        if cap_host == 0:
+            # Cannot pop from host: copy nothing and preserve tails. Skipping the loop
+            # rather than returning keeps src_ptr out of an unstructured branch. This also
+            # leaves cap at 0, which the loop below divides by -- safe only because
+            # pop_tokens is 0 here, so the body never runs. Keep the two in step.
+            pop_tokens = num_tokens * 0  # int64 zero: a literal 0 would be int32 here
+            new_tail_host = tail_host
 
     token_idx = pid
-    while token_idx < num_tokens:
+    while token_idx < pop_tokens:
         page_slot = token_idx // PAGE_SIZE
         token_in_page = token_idx % PAGE_SIZE
         page_id = tl.load(page_record_ptr + page_slot)
