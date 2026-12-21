@@ -1747,6 +1747,9 @@ class TestFusedMLASelfAttention:
         assert output.shape[2] == config.hidden_size
         assert bias.shape[0] == config.hidden_size
 
+    @pytest.mark.failing_on_rocm(
+        reason="ck_fused_attn rejects this fused MLA bf16 config on ROCm TE 2.19"
+    )
     def test_gpu_forward_bf16(self):
         if not is_te_min_version("1.10.0"):
             pytest.skip("Requires TE >= 1.10.0")

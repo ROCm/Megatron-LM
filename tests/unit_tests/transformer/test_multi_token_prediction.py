@@ -769,6 +769,9 @@ class TestMultiTokenPrediction:
         loss = output.mean()
         loss.backward()
 
+    @pytest.mark.failing_on_rocm(
+        reason="HSA abort in TE attention backward with MTP packed sequences on ROCm"
+    )
     @pytest.mark.skipif(
         not HAVE_TE or not is_te_min_version("2.1.0"),
         reason="grouped_gemm requires TransformerEngine >= 2.1.0",
