@@ -295,6 +295,10 @@ class GPTDataset(MegatronDataset):
                 document_lengths[-1] -= 1
                 if document_lengths[-1] == 0:
                     document_lengths.pop()
+            elif document_lengths[0] == 0:
+                # Without a shifted token, the previous sample may have consumed
+                # the entire first document. Do not emit a zero-length segment.
+                document_lengths.pop(0)
             # If the sample was padded (e.g., the last validation sample),
             # fold the padding into the last document so cu_seqlens[-1]
             # equals sequence_length.
