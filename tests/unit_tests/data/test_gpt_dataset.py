@@ -11,7 +11,11 @@ import pytest
 import torch
 
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
-from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
+from megatron.core.datasets.gpt_dataset import (
+    GPTDatasetConfig,
+    MockGPTDataset,
+    _get_ltor_masks_and_position_ids,
+)
 from megatron.core.datasets.utils import compile_helpers
 from megatron.core.tokenizers import MegatronTokenizer
 from megatron.core.utils import _merge_cu_seqlens_across_micro_batch
@@ -114,7 +118,41 @@ def test_mock_gpt_dataset():
     assert not torch.any(sample['loss_mask'])
 
 
-def test_inter_document_masking():
+def test_tokenizer_without_eod():
+    mask, loss, positions = _get_ltor_masks_and_position_ids(
+        torch.tensor([2, 0, 3]), None, True, True, True, True
+    )
+    torch.testing.assert_close(positions, torch.arange(3))
+    torch.testing.assert_close(loss, torch.ones(3, dtype=torch.float))
+    torch.testing.assert_close(mask, torch.ones(1, 3, 3, dtype=torch.bool).triu_(1))
+
+
+@pytest.mark.parametrize("reset_positions", [False, True])
+@pytest.mark.parametrize("reset_attention", [False, True])
+@pytest.mark.parametrize("create_mask", [False, True])
+@pytest.mark.parametrize(
+    "tokens, starts", [([0, 7, 0, 0, 8, 9], [0, 1, 1, 3, 4, 4]), ([5, 6], [0, 0]), ([5, 0], [0, 0])]
+)
+def test_document_boundaries(reset_positions, reset_attention, create_mask, tokens, starts):
+    n = len(tokens)
+    mask, loss, positions = _get_ltor_masks_and_position_ids(
+        torch.tensor(tokens), 0, reset_positions, reset_attention, True, create_mask
+    )
+    expected_positions = [i - starts[i] if reset_positions else i for i in range(n)]
+    torch.testing.assert_close(positions, torch.tensor(expected_positions))
+    expected_loss = torch.tensor([float(t != 0) for t in tokens], dtype=torch.float)
+    torch.testing.assert_close(loss, expected_loss)
+    if create_mask:
+        expected = [
+            [j > i or (reset_attention and j < starts[i]) for j in range(n)] for i in range(n)
+        ]
+        torch.testing.assert_close(mask, torch.tensor([expected]))
+    else:
+        assert mask is None
+
+
+@pytest.mark.parametrize("create_attention_mask", [False, True])
+def test_inter_document_masking(create_attention_mask, monkeypatch):
     if torch.distributed.is_available():
         Utils.initialize_distributed()
         if torch.distributed.get_rank() == 0:
@@ -136,7 +174,7 @@ def test_inter_document_masking():
         reset_position_ids=False,
         reset_attention_mask=False,
         eod_mask_loss=False,
-        create_attention_mask=False,
+        create_attention_mask=create_attention_mask,
         tokenizer=tokenizer,
         mid_level_dataset_surplus=0.005,
         inter_document_masking=True,
@@ -153,6 +191,7 @@ def test_inter_document_masking():
         assert "cu_seqlens" in sample
         assert "max_seqlen" in sample
         assert "attention_mask" not in sample
+        assert datasets[0].cached_attention_mask is None
 
         # Strip collation padding before validation.
         cu_seqlens = _merge_cu_seqlens_across_micro_batch(
@@ -188,6 +227,22 @@ def test_inter_document_masking():
     sample = datasets[0][None]
     assert not torch.any(sample["loss_mask"])
     assert "cu_seqlens" in sample
+
+    # A document used only for the shifted label contributes no input tokens.
+    # Padding in the second sample belongs to the final input document.
+    for parts in ([2, sequence_length - 2, 1], [2, 4]):
+        text = numpy.full(sequence_length + 1, datasets[0]._pad_token_id, dtype=numpy.int64)
+        text[: sum(parts)] = 1
+        monkeypatch.setattr(
+            datasets[0],
+            "_query_document_sample_shuffle_indices",
+            lambda idx, lengths=parts, data=text: (data.copy(), None, lengths.copy()),
+        )
+        sample = datasets[0][0]
+        assert sample["cu_seqlens"][:4].tolist() == [0, 2, sequence_length, sequence_length]
+        assert sample["max_seqlen"] == sequence_length - 2
+        expected = torch.cat((torch.arange(2), torch.arange(sequence_length - 2)))
+        torch.testing.assert_close(sample["position_ids"], expected)
 
 
 if __name__ == "__main__":
