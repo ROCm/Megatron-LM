@@ -255,13 +255,15 @@ class GPTDataset(MegatronDataset):
             not self.masks_and_position_ids_are_cacheable
             or not self.masks_and_position_ids_are_cached
         ):
+            # Packed samples use document lengths for both positions and attention.
+            packed = self.config.inter_document_masking
             attention_mask, loss_mask, position_ids = _get_ltor_masks_and_position_ids(
                 tokens,
                 self.config.tokenizer.eod,
-                self.config.reset_position_ids,
+                self.config.reset_position_ids and not packed,
                 self.config.reset_attention_mask,
                 self.config.eod_mask_loss,
-                self.config.create_attention_mask,
+                self.config.create_attention_mask and not packed,
             )
             if self.masks_and_position_ids_are_cacheable:
                 self.cached_attention_mask = attention_mask
@@ -304,16 +306,16 @@ class GPTDataset(MegatronDataset):
                     document_lengths[-1] += shortfall
                 else:
                     document_lengths.append(shortfall)
-            cu_seqlens = torch.tensor(numpy.cumsum([0] + document_lengths), dtype=torch.int32)
+            offsets = numpy.cumsum([0] + document_lengths, dtype=numpy.int32)
+            cu_seqlens = torch.from_numpy(offsets)
+            max_seqlen = torch.tensor(max(document_lengths), dtype=torch.int32)
 
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
-
-            # Reset position IDs per document.
-            position_ids = position_ids.clone()
-            for i in range(1, cu_seqlens.numel()):
-                start = cu_seqlens[i - 1].item()
-                end = cu_seqlens[i].item()
-                position_ids[start:end] = torch.arange(end - start, dtype=torch.long)
+            # Keep the cached absolute positions intact across samples.
+            if len(document_lengths) == 1:
+                position_ids = position_ids.clone()
+            else:
+                starts = numpy.repeat(offsets[:-1], document_lengths)
+                position_ids = position_ids - torch.from_numpy(starts)
 
             # Pad cu_seqlens to a fixed length so that default_collate can
             # stack samples with different numbers of documents. Trailing
@@ -764,7 +766,7 @@ def _build_shuffle_index(
 
 def _get_ltor_masks_and_position_ids(
     data: torch.Tensor,
-    eod_token: int,
+    eod_token: Optional[int],
     reset_position_ids: bool,
     reset_attention_mask: bool,
     eod_mask_loss: bool,
@@ -775,7 +777,7 @@ def _get_ltor_masks_and_position_ids(
     Args:
         data (torch.Tensor): The data tenor that holds the tokens from the dataset
 
-        eod_token (int): ID of the token to that is considered the EOD
+        eod_token (Optional[int]): EOD token ID, or None for tokenizers without EOS.
 
         reset_position_ids (bool): Switch to reset the document position ID's
 
@@ -794,47 +796,34 @@ def _get_ltor_masks_and_position_ids(
         torch.Tensor: The position ID's of the token
     """
     seq_length = data.numel()
-
-    if create_attention_mask:
-        attention_mask = torch.tril(
-            torch.ones((seq_length, seq_length), device=data.device)
-        ).unsqueeze(0)
-    else:
-        attention_mask = None
+    if eod_token is None:
+        # A tokenizer without EOS cannot mark document boundaries.
+        reset_position_ids = reset_attention_mask = eod_mask_loss = False
 
     # Loss mask.
     loss_mask = torch.ones(seq_length, dtype=torch.float, device=data.device)
     if eod_mask_loss:
         loss_mask[data == eod_token] = 0.0
 
-    # Position ids.
     position_ids = torch.arange(seq_length, dtype=torch.long, device=data.device)
-    # We need to clone as the ids will be modifed based on batch index.
-    if reset_position_ids:
-        position_ids = position_ids.clone()
-
-    if reset_position_ids or reset_attention_mask:
-        # Find indices where EOD token is.
-        eod_index = position_ids[data == eod_token]
-        # Detach indices from positions if going to modify positions.
+    if reset_position_ids or (create_attention_mask and reset_attention_mask):
+        # EOD belongs to the preceding document. Propagate each start to its last token.
+        starts = torch.zeros_like(position_ids)
+        starts[1:] = torch.where(data[:-1] == eod_token, position_ids[1:], 0)
+        starts = starts.cummax(dim=0).values
         if reset_position_ids:
-            eod_index = eod_index.clone()
+            position_ids -= starts
 
-        # Loop through EOD indices:
-        prev_index = 0
-        for j in range(eod_index.numel()):
-            i = eod_index[j]
-            # Mask attention loss.
-            if reset_attention_mask and attention_mask is not None:
-                attention_mask[0, (i + 1) :, : (i + 1)] = 0
-            # Reset positions.
-            if reset_position_ids:
-                position_ids[(i + 1) :] -= i + 1 - prev_index
-                prev_index = i + 1
-
-    if attention_mask is not None:
-        # Convert attention mask to binary:
-        attention_mask = attention_mask < 0.5
+    attention_mask = None
+    if create_attention_mask:
+        if reset_attention_mask:
+            # A token can see itself and earlier tokens in the same document.
+            visible = starts[:, None] == starts[None, :]
+            attention_mask = visible.tril_().logical_not_().unsqueeze(0)
+        else:
+            attention_mask = torch.ones(
+                (1, seq_length, seq_length), dtype=torch.bool, device=data.device
+            ).triu_(diagonal=1)
 
     return attention_mask, loss_mask, position_ids
 
